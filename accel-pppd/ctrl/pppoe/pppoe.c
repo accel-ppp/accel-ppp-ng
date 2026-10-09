@@ -141,8 +141,9 @@ static int sid_idx;
 struct nnle_handler_t pppoe_nnle_handler;
 LIST_HEAD(monitored_link_list);
 
-static void monitored_link_list_add(const char *name, const char *opt);
+static void monitored_link_list_add(const char *name, const char *opt, int configured);
 static void monitored_link_list_del(const char *name);
+static void load_interfaces(struct conf_sect_t *s);
 struct monitored_link_list_entry_t * monitored_link_list_find(const char *name);
 
 static uint8_t bc_addr[ETH_ALEN] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
@@ -1005,7 +1006,8 @@ static int check_padi_limit(struct pppoe_serv_t *serv, uint8_t *addr)
 	struct padi_t *padi;
 	struct timespec ts;
 
-	if (serv->padi_limit == 0)
+	/* A reload may have disabled the limit with entries still queued */
+	if (serv->padi_limit == 0 && list_empty(&serv->padi_list))
 		goto connlimit_check;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1021,7 +1023,11 @@ static int check_padi_limit(struct pppoe_serv_t *serv, uint8_t *addr)
 			break;
 	}
 
-	if (serv->padi_cnt == serv->padi_limit)
+	if (serv->padi_limit == 0)
+		goto connlimit_check;
+
+	/* >= as a reload can lower the limit below padi_cnt */
+	if (serv->padi_cnt >= serv->padi_limit)
 		return -1;
 
 	if (conf_padi_limit && total_padi_cnt >= conf_padi_limit)
@@ -1572,19 +1578,27 @@ static void __pppoe_server_start(const char *ifname, const char *opt, void *cli,
 	}
 #endif /* HAVE_SESSION_HOOKS */
 
-	pthread_rwlock_rdlock(&serv_lock);
+	pthread_rwlock_wrlock(&serv_lock);
 	list_for_each_entry(serv, &serv_list, entry) {
 		if (serv->net == net && !strcmp(serv->ifname, ifname) && !serv->stopping) {
-			if (cli)
+			if (cli) {
+				pthread_rwlock_unlock(&serv_lock);
 				cli_send(cli, "error: already exists\r\n");
+				return;
+			}
+			/*
+			 * Still listed in the configuration: keep it running so its
+			 * sessions survive, but pick up the new padi-limit and the
+			 * options used should the link be recreated.
+			 */
+			serv->active = 1;
+			serv->padi_limit = padi_limit;
+			monitored_link_list_add(ifname, opt, !vlan_mon);
 			pthread_rwlock_unlock(&serv_lock);
 			return;
 		}
 	}
-	pthread_rwlock_unlock(&serv_lock);
-
-	pthread_rwlock_wrlock(&serv_lock);
-	monitored_link_list_add(ifname, opt);
+	monitored_link_list_add(ifname, opt, !vlan_mon);
 	pthread_rwlock_unlock(&serv_lock);
 
 	if (vid && !vlan_mon && vlan_mon_check_busy(parent_ifindex, vid))
@@ -1708,8 +1722,12 @@ static void __pppoe_server_start(const char *ifname, const char *opt, void *cli,
 
 	if (vlan_mon) {
 		serv->vlan_mon = 1;
+		serv->vlan_mon_dyn = 1;
+		serv->vlan_mon_covered = 1;
 		set_vlan_timeout(serv);
 	}
+
+	serv->active = 1;
 
 	pthread_rwlock_wrlock(&serv_lock);
 	list_add_tail(&serv->entry, &serv_list);
@@ -1774,7 +1792,9 @@ void pppoe_server_free(struct pppoe_serv_t *serv)
 	if (serv->vlan_mon && conf_vlan_timeout) {
 		log_info2("pppoe: remove vlan %s\n", serv->ifname);
 		iplink_vlan_del(serv->ifindex);
-		vlan_mon_add_vid(serv->parent_ifindex, ETH_P_PPP_DISC, serv->vid);
+		/* re-arming would undo a reload that dropped this VLAN */
+		if (serv->vlan_mon_covered)
+			vlan_mon_add_vid(serv->parent_ifindex, ETH_P_PPP_DISC, serv->vid);
 	}
 
 	triton_context_unregister(&serv->ctx);
@@ -2043,6 +2063,10 @@ static void add_vlan_mon(const char *opt, long *mask)
 	memcpy(mask1, mask, sizeof(mask1));
 	list_for_each_entry(serv, &serv_list, entry) {
 		if (serv->parent_ifindex == ifindex &&
+		    !(mask[serv->vid / (8*sizeof(long))] & (1lu << (serv->vid % (8*sizeof(long))))))
+			serv->vlan_mon_covered = 1;
+
+		if (serv->parent_ifindex == ifindex &&
 		    !(mask1[serv->vid / (8*sizeof(long))] & 1lu << (serv->vid % (8*sizeof(long))))) {
 			mask1[serv->vid / (8*sizeof(long))] |= 1lu << (serv->vid % (8*sizeof(long)));
 
@@ -2082,6 +2106,10 @@ static int __load_vlan_mon_re(int index, int flags, const char *name, int iflink
 
 	memcpy(mask1, arg->arg1, sizeof(mask1));
 	list_for_each_entry(serv, &serv_list, entry) {
+		if (serv->parent_ifindex == index &&
+		    !(((long *)arg->arg1)[serv->vid / (8*sizeof(long))] & (1lu << (serv->vid % (8*sizeof(long))))))
+			serv->vlan_mon_covered = 1;
+
 		if (serv->parent_ifindex == index &&
 		    !(mask1[serv->vid / (8*sizeof(long))] & (1lu << (serv->vid % (8*sizeof(long)))))) {
 			mask1[serv->vid / (8*sizeof(long))] |= 1lu << (serv->vid % (8*sizeof(long)));
@@ -2133,9 +2161,35 @@ static void load_vlan_mon_re(const char *opt, long *mask, int len)
 
 }
 
+/*
+ * Stop the servers vlan-mon created on VLANs the new configuration no
+ * longer monitors. Without this they would keep accepting sessions: the
+ * driver's default autoclean=0 leaves their links in place when the
+ * monitor registration goes away. Servers started by an "interface"
+ * option are left to load_interfaces().
+ */
+static void stop_uncovered_vlan_mon(void)
+{
+	struct pppoe_serv_t *serv;
+
+	pthread_rwlock_rdlock(&serv_lock);
+	list_for_each_entry(serv, &serv_list, entry) {
+		if (!serv->vlan_mon_dyn || serv->vlan_mon_covered || serv->stopping)
+			continue;
+
+		log_info1("pppoe: vlan-mon: %s is no longer monitored,"
+			  " stopping the service on it\n", serv->ifname);
+
+		serv->stop_cause = TERM_ADMIN_RESET;
+		triton_context_call(&serv->ctx, (triton_event_func)_server_stop, serv);
+	}
+	pthread_rwlock_unlock(&serv_lock);
+}
+
 static void load_vlan_mon(struct conf_sect_t *sect)
 {
 	struct conf_option_t *opt;
+	struct pppoe_serv_t *serv;
 	long mask[4096/8/sizeof(long)];
 	static int registered = 0;
 
@@ -2145,6 +2199,17 @@ static void load_vlan_mon(struct conf_sect_t *sect)
 	}
 
 	vlan_mon_del(-1, ETH_P_PPP_DISC);
+
+	/* re-marked below by add_vlan_mon() and __load_vlan_mon_re() */
+	pthread_rwlock_wrlock(&serv_lock);
+	list_for_each_entry(serv, &serv_list, entry)
+		serv->vlan_mon_covered = 0;
+	pthread_rwlock_unlock(&serv_lock);
+
+	if (!sect) {
+		stop_uncovered_vlan_mon();
+		return;
+	}
 
 	list_for_each_entry(opt, &sect->items, entry) {
 		if (strcmp(opt->name, "vlan-mon"))
@@ -2161,6 +2226,8 @@ static void load_vlan_mon(struct conf_sect_t *sect)
 		else
 			add_vlan_mon(opt->val, mask);
 	}
+
+	stop_uncovered_vlan_mon();
 }
 
 
@@ -2297,23 +2364,89 @@ static void load_config(void)
 	if (opt && atoi(opt) >= 0)
 		conf_vlan_timeout = atoi(opt);
 
+	/* A section removed by a reload is treated as an empty one */
+	load_interfaces(s);
 	load_vlan_mon(s);
 }
 
-static void load_interfaces()
+/*
+ * Reconcile serv_list against the "interface" options of the [pppoe]
+ * section. Called both at startup and on configuration reload, so it has
+ * to be idempotent: interfaces that are still configured keep running
+ * (and keep their sessions), newly configured ones are started, and ones
+ * that have disappeared from the configuration are stopped.
+ *
+ * This mirrors load_interfaces() in ctrl/ipoe/ipoe.c, except that servers
+ * on vlan-mon VLANs are not swept here - they are not named in the
+ * configuration, so an unrelated reload would otherwise drop every
+ * dynamically created VLAN sub-interface and its sessions. Those are
+ * checked against the vlan-mon ranges by load_vlan_mon() instead.
+ */
+static void load_interfaces(struct conf_sect_t *s)
 {
-	struct conf_sect_t *s = conf_get_section("pppoe");
+	struct pppoe_serv_t *serv;
 	struct conf_option_t *opt;
+	struct monitored_link_list_entry_t *link;
+	struct list_head *pos, *n;
 
-	list_for_each_entry(opt, &s->items, entry) {
-		if (!strcmp(opt->name, "interface")) {
-			if (opt->val)
-				pppoe_server_start(opt->val, NULL);
+	pthread_rwlock_wrlock(&serv_lock);
+	list_for_each_entry(serv, &serv_list, entry)
+		serv->active = 0;
+	list_for_each_entry(link, &monitored_link_list, entry)
+		link->active = 0;
+	pthread_rwlock_unlock(&serv_lock);
+
+	if (s) {
+		list_for_each_entry(opt, &s->items, entry) {
+			if (!strcmp(opt->name, "interface")) {
+				if (opt->val)
+					pppoe_server_start(opt->val, NULL);
+			}
 		}
 	}
+
+	/*
+	 * Drop whatever the configuration no longer mentions. _server_stop()
+	 * is queued into the server's own context, so it runs once the reload
+	 * handler has returned and the lock has been released.
+	 */
+	pthread_rwlock_wrlock(&serv_lock);
+	list_for_each_entry(serv, &serv_list, entry) {
+		if (serv->active || serv->stopping || serv->vlan_mon)
+			continue;
+
+		log_info1("pppoe: interface %s is no longer configured,"
+			  " stopping the service on it\n", serv->ifname);
+
+		serv->stop_cause = TERM_ADMIN_RESET;
+		triton_context_call(&serv->ctx, (triton_event_func)_server_stop, serv);
+	}
+
+	/*
+	 * Also forget links that are no longer configured but currently have
+	 * no server (start failed, or the link was deleted), so a later link
+	 * add event does not start PPPoE on them. Entries backing a vlan-mon
+	 * server are left to vlan-mon.
+	 */
+	list_for_each_safe(pos, n, &monitored_link_list) {
+		link = list_entry(pos, typeof(*link), entry);
+		if (link->active)
+			continue;
+
+		list_for_each_entry(serv, &serv_list, entry) {
+			if (serv->vlan_mon && !serv->stopping &&
+			    !strcmp(serv->ifname, link->name))
+				break;
+		}
+		if (&serv->entry != &serv_list)
+			continue;
+
+		monitored_link_list_del(link->name);
+	}
+	pthread_rwlock_unlock(&serv_lock);
 }
 
-static void monitored_link_list_add(const char *name, const char *opt)
+static void monitored_link_list_add(const char *name, const char *opt, int configured)
 {
 	struct monitored_link_list_entry_t *s;
 
@@ -2322,14 +2455,23 @@ static void monitored_link_list_add(const char *name, const char *opt)
 	}
 
 	s = monitored_link_list_find(name);
-	/* TODO: update opt? */
-	/* already exists */
-	if (s != NULL)
+	if (s != NULL) {
+		if (!configured)
+			return;
+
+		s->active = 1;
+		/* opt may be s->opt itself when called from pppoe_on_add_link() */
+		if (opt && (!s->opt || strcmp(opt, s->opt))) {
+			free(s->opt);
+			s->opt = strdup(opt);
+		}
 		return;
+	}
 
 	s = malloc(sizeof(*s));
 	s->name = strdup(name);
 	s->opt = NULL;
+	s->active = configured;
 	if (opt)
 		s->opt = strdup(opt);
 
@@ -2423,7 +2565,6 @@ static void pppoe_init(void)
 		return;
 	}
 
-	load_interfaces();
 	load_config();
 
 	connlimit_loaded = triton_module_loaded("connlimit");
