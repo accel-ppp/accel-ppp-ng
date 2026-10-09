@@ -31,17 +31,34 @@ struct ippool_t
 	struct list_head gw_list;
 	struct list_head tunnel_list;
 	struct list_head items;
+	/*
+	 * Addresses handed out by get_ip() and not yet returned. Without this
+	 * a leased address has no representation in the pool at all, and a
+	 * reload has no way to tell which addresses are still in use.
+	 */
+	struct list_head used;
 	uint32_t startip;
 	uint32_t endip;
 	struct ippool_t *next;
 	generate_func generate;
 	spinlock_t lock;
+	/* dropped from the configuration; drains as its leases are returned */
+	int dead;
+	/* only used while ippool_reload() is reconciling */
+	struct ippool_t *final;
 };
 
 struct ippool_item_t
 {
 	struct list_head entry;
 	struct ippool_t *pool;
+	/* address is no longer configured: free on release instead of reusing */
+	int stale;
+	/*
+	 * Another pool's copy of this address, set aside by a reload because
+	 * the address was leased at the time. put_ip() hands it to that pool.
+	 */
+	struct ippool_item_t *replacement;
 	struct ipv4db_item_t it;
 };
 
@@ -63,6 +80,12 @@ static int conf_attr = 88; // Framed-Pool
 
 static int cnt;
 static LIST_HEAD(pool_list);
+/*
+ * Pools dropped from the configuration. They are kept because addresses
+ * leased out of them still point back at them, and because a later reload
+ * has to be able to see those leases.
+ */
+static LIST_HEAD(dead_pools);
 static struct ippool_t *def_pool;
 
 struct ippool_t *create_pool(char *name)
@@ -75,6 +98,7 @@ struct ippool_t *create_pool(char *name)
 	INIT_LIST_HEAD(&p->gw_list);
 	INIT_LIST_HEAD(&p->tunnel_list);
 	INIT_LIST_HEAD(&p->items);
+	INIT_LIST_HEAD(&p->used);
 	spinlock_init(&p->lock);
 
 	if (name)
@@ -88,8 +112,17 @@ struct ippool_t *find_pool(char *name, int create)
 	struct ippool_t *p;
 
 	list_for_each_entry(p, &pool_list, entry) {
-		if (!strcmp(p->name, name))
+		if (!strcmp(p->name, name)) {
+			/*
+			 * The pool owns its name, so the copy the caller
+			 * allocated for us is redundant. Releasing it here
+			 * matters on reload, where every range option looks
+			 * its pool up again.
+			 */
+			if (create)
+				_free(name);
 			return p;
+		}
 	}
 
 	if (create)
@@ -267,18 +300,24 @@ static void generate_pool_p2p(struct ippool_t *p)
 		}
 
 		if (!conf_gw_ip_address) {
-			if (list_empty(&p->gw_list))
+			if (list_empty(&p->gw_list)) {
+				free(peer_addr);
 				break;
-			else {
+			} else {
 				addr = list_entry(p->gw_list.next, typeof(*addr), entry);
 				list_del(&addr->entry);
 			}
-		} else if (conf_gw_ip_address == peer_addr->addr)
+		} else if (conf_gw_ip_address == peer_addr->addr) {
+			free(peer_addr);
 			continue;
+		}
 
 		it = malloc(sizeof(*it));
 		if (!it) {
 			fprintf(stderr, "ippool: out of memory\n");
+			free(peer_addr);
+			if (!conf_gw_ip_address)
+				free(addr);
 			break;
 		}
 
@@ -293,6 +332,10 @@ static void generate_pool_p2p(struct ippool_t *p)
 		it->it.peer_addr = peer_addr->addr;
 
 		list_add_tail(&it->entry, &p->items);
+
+		free(peer_addr);
+		if (!conf_gw_ip_address)
+			free(addr);
 	}
 }
 
@@ -363,6 +406,7 @@ static struct ipv4db_item_t *get_ip(struct ap_session *ses)
 		if (!list_empty(&pool->items)) {
 			it = list_entry(pool->items.next, typeof(*it), entry);
 			list_del(&it->entry);
+			list_add_tail(&it->entry, &pool->used);
 		} else
 			it = NULL;
 		spin_unlock(&pool->lock);
@@ -387,10 +431,39 @@ static struct ipv4db_item_t *get_ip(struct ap_session *ses)
 static void put_ip(struct ap_session *ses, struct ipv4db_item_t *it)
 {
 	struct ippool_item_t *pit = container_of(it, typeof(*pit), it);
+	struct ippool_t *p = pit->pool;
+	struct ippool_item_t *r;
 
-	spin_lock(&pit->pool->lock);
-	list_add_tail(&pit->entry, &pit->pool->items);
-	spin_unlock(&pit->pool->lock);
+	spin_lock(&p->lock);
+	list_del(&pit->entry);
+
+	r = pit->replacement;
+	pit->replacement = NULL;
+
+	/*
+	 * A reload may have taken this address out of the pool while the
+	 * session was still using it. The session was left alone; the address
+	 * simply leaves the pool now instead of being handed out again.
+	 */
+	if (pit->stale || p->dead) {
+		spin_unlock(&p->lock);
+		free(pit);
+	} else {
+		list_add_tail(&pit->entry, &p->items);
+		spin_unlock(&p->lock);
+	}
+
+	if (r) {
+		p = r->pool;
+		spin_lock(&p->lock);
+		if (p->dead) {
+			spin_unlock(&p->lock);
+			free(r);
+		} else {
+			list_add_tail(&r->entry, &p->items);
+			spin_unlock(&p->lock);
+		}
+	}
 }
 
 static struct ipdb_t ipdb = {
@@ -440,6 +513,7 @@ static int session_restore(struct ap_session *ses, struct backup_mod *m)
 	list_for_each_entry(it, &def_pool->items, entry) {
 		if (peer_addr == it->it.peer_addr && addr == it->it.addr) {
 			list_del(&it->entry);
+			list_add_tail(&it->entry, &def_pool->used);
 			it0 = it;
 			break;
 		}
@@ -452,6 +526,7 @@ static int session_restore(struct ap_session *ses, struct backup_mod *m)
 			list_for_each_entry(it, &p->items, entry) {
 				if (peer_addr == it->it.peer_addr && addr == it->it.addr) {
 					list_del(&it->entry);
+					list_add_tail(&it->entry, &p->used);
 					it0 = it;
 					break;
 				}
@@ -459,6 +534,26 @@ static int session_restore(struct ap_session *ses, struct backup_mod *m)
 			spin_unlock(&p->lock);
 			if (it0)
 				break;
+		}
+	}
+
+	/*
+	 * An address no pool offers still has to be visible to a reload, or
+	 * the reload could hand it out a second time. Track it as a stale
+	 * lease of the default pool; put_ip() frees it on release.
+	 */
+	if (!it0) {
+		it0 = malloc(sizeof(*it0));
+		if (it0) {
+			memset(it0, 0, sizeof(*it0));
+			it0->pool = def_pool;
+			it0->stale = 1;
+			it0->it.owner = &ipdb;
+			it0->it.addr = addr;
+			it0->it.peer_addr = peer_addr;
+			spin_lock(&def_pool->lock);
+			list_add_tail(&it0->entry, &def_pool->used);
+			spin_unlock(&def_pool->lock);
 		}
 	}
 
@@ -614,17 +709,24 @@ static void ippool_init1(void)
 	ipdb_register(&ipdb);
 }
 
-static void ippool_init2(void)
+/*
+ * Build pool_list and def_pool from the [ip-pool] section. Only ever
+ * appends to the (empty) globals, so it can be re-run against a fresh set
+ * of pools on reload. Unparseable options are logged and skipped rather
+ * than being fatal, so this cannot fail as a whole. A missing section
+ * yields an empty default pool.
+ */
+static void build_pools(void)
 {
 	struct conf_sect_t *s = conf_get_section("ip-pool");
 	struct conf_option_t *opt;
 	struct ippool_t *pool, *next;
 	generate_func generate;
 
+	def_pool = create_pool(NULL);
+
 	if (!s)
 		return;
-
-	def_pool = create_pool(NULL);
 
 	list_for_each_entry(opt, &s->items, entry) {
 #ifdef RADIUS
@@ -673,6 +775,472 @@ static void ippool_init2(void)
 		else
 			log_warn("ippool: pool '%s' is empty or not defined\n", pool->name);
 	}
+}
+
+static int cmp_item_addr(const void *a, const void *b)
+{
+	in_addr_t x = (*(struct ippool_item_t * const *)a)->it.peer_addr;
+	in_addr_t y = (*(struct ippool_item_t * const *)b)->it.peer_addr;
+
+	if (ntohl(x) < ntohl(y))
+		return -1;
+	if (ntohl(x) > ntohl(y))
+		return 1;
+
+	return 0;
+}
+
+#define FRESH_FREE		1
+#define FRESH_REPLACEMENT	2
+
+/*
+ * Every address generated by a reload, across all freshly built pools,
+ * sorted so that each lease can find its copies in logarithmic time - a
+ * /16 pool against a few thousand leases is far too much work to do by
+ * walking lists.
+ */
+struct fresh_t {
+	struct ippool_item_t **arr;
+	/* FRESH_*: what happens to an address that is currently leased */
+	char *taken;
+	unsigned int cnt;
+};
+
+static unsigned int fresh_add_pool(struct ippool_t *p,
+				   struct ippool_item_t **arr)
+{
+	struct ippool_item_t *it;
+	unsigned int n = 0;
+
+	list_for_each_entry(it, &p->items, entry) {
+		if (arr)
+			arr[n] = it;
+		n++;
+	}
+
+	return n;
+}
+
+static int fresh_build(struct fresh_t *f)
+{
+	struct ippool_t *p;
+	unsigned int n;
+
+	f->arr = NULL;
+	f->taken = NULL;
+
+	n = fresh_add_pool(def_pool, NULL);
+	list_for_each_entry(p, &pool_list, entry)
+		n += fresh_add_pool(p, NULL);
+
+	f->cnt = n;
+	if (!n)
+		return 0;
+
+	f->arr = malloc(n * sizeof(*f->arr));
+	f->taken = calloc(n, 1);
+	if (!f->arr || !f->taken) {
+		free(f->arr);
+		free(f->taken);
+		return -1;
+	}
+
+	n = fresh_add_pool(def_pool, f->arr);
+	list_for_each_entry(p, &pool_list, entry)
+		n += fresh_add_pool(p, f->arr + n);
+
+	qsort(f->arr, n, sizeof(*f->arr), cmp_item_addr);
+
+	return 0;
+}
+
+/* Index of the first copy of addr, or f->cnt if there is none */
+static unsigned int fresh_find(const struct fresh_t *f, in_addr_t addr)
+{
+	unsigned int lo = 0, hi = f->cnt;
+	uint32_t key = ntohl(addr);
+
+	while (lo < hi) {
+		unsigned int mid = lo + (hi - lo) / 2;
+
+		if (ntohl(f->arr[mid]->it.peer_addr) < key)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+
+	if (lo < f->cnt && f->arr[lo]->it.peer_addr == addr)
+		return lo;
+
+	return f->cnt;
+}
+
+/*
+ * Take every freshly generated copy of the addresses leased out of pool
+ * o, so that a reload can never hand out an address twice.
+ *
+ * A lease survives as-is only if o is still configured to offer its
+ * address; otherwise it is marked stale, and put_ip() frees it when the
+ * session ends - the session itself is never disturbed. A copy generated
+ * by a different pool, which is what a rename or a moved range produces,
+ * is kept aside as the lease's replacement and handed to that pool on
+ * release, so the address is not lost to it until the next reload.
+ *
+ * Duplicates - which overlapping ranges can produce - are all taken, so
+ * an address that is currently leased cannot be left on a free list.
+ */
+static void fresh_claim_leases(struct fresh_t *f, struct ippool_t *o)
+{
+	struct ippool_item_t *it, *r;
+	unsigned int i;
+	int own;
+
+	spin_lock(&o->lock);
+
+	list_for_each_entry(it, &o->used, entry) {
+		own = 0;
+
+		for (i = fresh_find(f, it->it.peer_addr);
+		     i < f->cnt && f->arr[i]->it.peer_addr == it->it.peer_addr;
+		     i++) {
+			if (f->taken[i])
+				continue;
+
+			r = f->arr[i];
+			if (r->pool->final == o) {
+				f->taken[i] = FRESH_FREE;
+				own = 1;
+			} else if (!it->replacement) {
+				f->taken[i] = FRESH_REPLACEMENT;
+				it->replacement = r;
+			} else
+				f->taken[i] = FRESH_FREE;
+		}
+
+		it->stale = !own;
+	}
+
+	spin_unlock(&o->lock);
+}
+
+/*
+ * Unlink the taken copies from the pools they were generated in. Only
+ * done once every lease has been seen, since the index refers to them.
+ */
+static void fresh_release(struct fresh_t *f)
+{
+	struct ippool_item_t *it;
+	unsigned int i;
+
+	for (i = 0; i < f->cnt; i++) {
+		it = f->arr[i];
+
+		switch (f->taken[i]) {
+		case FRESH_FREE:
+			list_del(&it->entry);
+			free(it);
+			break;
+		case FRESH_REPLACEMENT:
+			list_del(&it->entry);
+			it->pool = it->pool->final;
+			break;
+		}
+	}
+
+	free(f->arr);
+	free(f->taken);
+}
+
+/*
+ * Replacements are worked out from scratch on every reload. Dropping the
+ * previous ones first also means none of them can point at a pool that
+ * this reload retires.
+ */
+static void drop_replacements(struct ippool_t *p)
+{
+	struct ippool_item_t *it;
+
+	spin_lock(&p->lock);
+	list_for_each_entry(it, &p->used, entry) {
+		if (it->replacement) {
+			free(it->replacement);
+			it->replacement = NULL;
+		}
+	}
+	spin_unlock(&p->lock);
+}
+
+/*
+ * Hand the addresses of a freshly built pool over to the pool object that
+ * already exists under the same name. The existing object has to stay
+ * alive: addresses currently leased out point back at it, and they outlive
+ * the reload.
+ */
+static void reconcile_pool(struct ippool_t *o, struct ippool_t *p)
+{
+	struct ippool_item_t *it;
+	struct list_head *pos, *n;
+
+	spin_lock(&o->lock);
+
+	/* the old free list is superseded wholesale */
+	list_for_each_safe(pos, n, &o->items) {
+		it = list_entry(pos, typeof(*it), entry);
+		list_del(&it->entry);
+		free(it);
+	}
+
+	list_for_each_entry(it, &p->items, entry)
+		it->pool = o;
+	list_splice_init(&p->items, &o->items);
+
+	o->startip = p->startip;
+	o->endip = p->endip;
+	o->generate = p->generate;
+
+	spin_unlock(&o->lock);
+}
+
+static struct ippool_t *find_pool_in(struct list_head *list, const char *name)
+{
+	struct ippool_t *p;
+
+	list_for_each_entry(p, list, entry) {
+		if (!strcmp(p->name, name))
+			return p;
+	}
+
+	return NULL;
+}
+
+/*
+ * Free a pool object whose addresses have already been moved elsewhere.
+ * The staging lists have to be drained explicitly: generate_pool_p2p()
+ * leaves gw_list untouched when gw-ip-address is set, and stops on the
+ * shorter of the two lists otherwise, so they are routinely non-empty.
+ */
+static void free_pool_shell(struct ippool_t *p)
+{
+	struct list_head *pos, *n;
+	struct ipaddr_t *a;
+
+	list_for_each_safe(pos, n, &p->gw_list) {
+		a = list_entry(pos, typeof(*a), entry);
+		list_del(&a->entry);
+		free(a);
+	}
+
+	list_for_each_safe(pos, n, &p->tunnel_list) {
+		a = list_entry(pos, typeof(*a), entry);
+		list_del(&a->entry);
+		free(a);
+	}
+
+	if (p->name)
+		_free(p->name);
+	free(p);
+}
+
+/* Free a freshly built pool that is not going to be used */
+static void discard_pool(struct ippool_t *p)
+{
+	struct ippool_item_t *it;
+	struct list_head *pos, *n;
+
+	list_for_each_safe(pos, n, &p->items) {
+		it = list_entry(pos, typeof(*it), entry);
+		list_del(&it->entry);
+		free(it);
+	}
+
+	free_pool_shell(p);
+}
+
+/*
+ * Retire a pool that the configuration no longer mentions. Its free
+ * addresses go away immediately; the ones still leased are already marked
+ * stale, so put_ip() releases them as the sessions end. The object is kept
+ * on dead_pools, as those items still point at it, and is reaped by the
+ * first reload after its last lease has come back.
+ */
+static void retire_pool(struct ippool_t *p)
+{
+	struct ippool_item_t *it;
+	struct list_head *pos, *n;
+
+	spin_lock(&p->lock);
+
+	p->dead = 1;
+	p->next = NULL;
+
+	list_for_each_safe(pos, n, &p->items) {
+		it = list_entry(pos, typeof(*it), entry);
+		list_del(&it->entry);
+		free(it);
+	}
+
+	spin_unlock(&p->lock);
+
+	log_info1("ippool: pool '%s' is no longer configured\n",
+		  p->name ? p->name : "<default>");
+}
+
+static void ippool_reload(void)
+{
+	LIST_HEAD(old_pools);
+	struct ippool_t *old_def = def_pool;
+	in_addr_t old_gw_ip_address = conf_gw_ip_address;
+	int old_shuffle = conf_shuffle;
+#ifdef RADIUS
+	int old_vendor = conf_vendor;
+	int old_attr = conf_attr;
+#endif
+	int old_cnt = cnt;
+	struct ippool_t *p, *o;
+	struct list_head *pos, *n;
+	struct fresh_t fresh;
+
+	/*
+	 * Retired pools whose last lease has come back are unreferenced:
+	 * put_ip() has freed every item that pointed at them, no live pool
+	 * has them in its next= chain, and replacements only ever point at
+	 * pools that were live when they were created.
+	 */
+	list_for_each_safe(pos, n, &dead_pools) {
+		o = list_entry(pos, typeof(*o), entry);
+		if (!list_empty(&o->used))
+			continue;
+		list_del(&o->entry);
+		free_pool_shell(o);
+	}
+
+	/*
+	 * Rebuild from scratch rather than trying to work out an incremental
+	 * delta: the generate callbacks pair gateway with peer addresses and
+	 * group net30 blocks over a whole pool at a time, so the only way to
+	 * be sure the result matches the configuration is to run them exactly
+	 * as they run at startup. The live pools are moved aside first and
+	 * reconciled against the result afterwards.
+	 */
+	list_replace_init(&pool_list, &old_pools);
+	def_pool = NULL;
+	cnt = 0;
+	/* so that dropping an option restores its default rather than
+	 * leaving the previous value in place */
+	conf_gw_ip_address = 0;
+	conf_shuffle = 0;
+#ifdef RADIUS
+	conf_vendor = 0;
+	conf_attr = 88;
+#endif
+
+	build_pools();
+
+	/*
+	 * Work out which object each newly built pool resolves to - the
+	 * pre-existing one where the name is already known, so that leases
+	 * survive, otherwise the new one as-is.
+	 */
+	def_pool->final = old_def;
+
+	list_for_each_entry(p, &pool_list, entry) {
+		o = find_pool_in(&old_pools, p->name);
+		p->final = o ? o : p;
+	}
+
+	/*
+	 * The last step that can fail. Up to here nothing that is in use has
+	 * been touched, so the reload can still be abandoned as a whole.
+	 */
+	if (fresh_build(&fresh)) {
+		log_error("ippool: out of memory, keeping the pools currently"
+			  " in use\n");
+
+		list_for_each_safe(pos, n, &pool_list) {
+			p = list_entry(pos, typeof(*p), entry);
+			list_del(&p->entry);
+			discard_pool(p);
+		}
+		discard_pool(def_pool);
+
+		list_replace_init(&old_pools, &pool_list);
+		def_pool = old_def;
+		cnt = old_cnt;
+		conf_gw_ip_address = old_gw_ip_address;
+		conf_shuffle = old_shuffle;
+#ifdef RADIUS
+		conf_vendor = old_vendor;
+		conf_attr = old_attr;
+#endif
+		return;
+	}
+
+	/* Re-point the next= chains at the surviving objects. */
+	if (def_pool->next)
+		old_def->next = def_pool->next->final;
+	else
+		old_def->next = NULL;
+
+	list_for_each_entry(p, &pool_list, entry) {
+		if (p->final != p)
+			p->final->next = p->next ? p->next->final : NULL;
+		else if (p->next)
+			p->next = p->next->final;
+	}
+
+	/*
+	 * Take every address that somebody is still using out of the newly
+	 * built pools, wherever the session got it from - the pool that is
+	 * being kept, one that is about to be retired, or one retired by an
+	 * earlier reload.
+	 */
+	drop_replacements(old_def);
+	list_for_each_entry(o, &old_pools, entry)
+		drop_replacements(o);
+	list_for_each_entry(o, &dead_pools, entry)
+		drop_replacements(o);
+
+	fresh_claim_leases(&fresh, old_def);
+	list_for_each_entry(o, &old_pools, entry)
+		fresh_claim_leases(&fresh, o);
+	list_for_each_entry(o, &dead_pools, entry)
+		fresh_claim_leases(&fresh, o);
+
+	fresh_release(&fresh);
+
+	/* Hand the addresses over and swap the objects in. */
+	reconcile_pool(old_def, def_pool);
+	free_pool_shell(def_pool);
+	def_pool = old_def;
+
+	list_for_each_safe(pos, n, &pool_list) {
+		p = list_entry(pos, typeof(*p), entry);
+		o = p->final;
+		if (o == p)
+			continue;
+
+		reconcile_pool(o, p);
+		list_del(&o->entry);
+		list_replace(&p->entry, &o->entry);
+		free_pool_shell(p);
+	}
+
+	/* Whatever is left was not mentioned by the new configuration. */
+	list_for_each_safe(pos, n, &old_pools) {
+		p = list_entry(pos, typeof(*p), entry);
+		list_del(&p->entry);
+		retire_pool(p);
+		list_add_tail(&p->entry, &dead_pools);
+	}
+}
+
+/*
+ * Set up even without an [ip-pool] section, so that one added later is
+ * picked up by a reload.
+ */
+static void ippool_init2(void)
+{
+	build_pools();
 
 #ifdef USE_BACKUP
 	backup_register_module(&backup_mod);
@@ -682,6 +1250,8 @@ static void ippool_init2(void)
 	if (triton_module_loaded("radius"))
 		triton_event_register_handler(EV_RADIUS_ACCESS_ACCEPT, (triton_event_func)ev_radius_access_accept);
 #endif
+
+	triton_event_register_handler(EV_CONFIG_RELOAD, (triton_event_func)ippool_reload);
 }
 
 DEFINE_INIT(51, ippool_init1);
