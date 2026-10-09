@@ -12,6 +12,7 @@
 #include "backup.h"
 #include "ap_session_backup.h"
 
+#include "cli.h"
 #include "ipdb.h"
 
 #ifdef RADIUS
@@ -1234,6 +1235,49 @@ static void ippool_reload(void)
 	}
 }
 
+static void show_pool(void *client, struct ippool_t *p)
+{
+	struct ippool_item_t *it;
+	unsigned int free_cnt = 0, used_cnt = 0;
+
+	spin_lock(&p->lock);
+	list_for_each_entry(it, &p->items, entry)
+		free_cnt++;
+	list_for_each_entry(it, &p->used, entry)
+		used_cnt++;
+	spin_unlock(&p->lock);
+
+	cli_sendv(client, "  %s: free %u, used %u",
+		  p->name ? p->name : "<default>", free_cnt, used_cnt);
+
+	if (p->next && p->next->name)
+		cli_sendv(client, ", next %s", p->next->name);
+
+	if (p->dead)
+		cli_send(client, " (retired, draining)");
+
+	cli_send(client, "\r\n");
+}
+
+static int show_pool_exec(const char *cmd, char * const *fields,
+			  int fields_cnt, void *client)
+{
+	struct ippool_t *p;
+
+	cli_send(client, "ip-pool:\r\n");
+
+	if (def_pool)
+		show_pool(client, def_pool);
+
+	list_for_each_entry(p, &pool_list, entry)
+		show_pool(client, p);
+
+	list_for_each_entry(p, &dead_pools, entry)
+		show_pool(client, p);
+
+	return CLI_CMD_OK;
+}
+
 /*
  * Set up even without an [ip-pool] section, so that one added later is
  * picked up by a reload.
@@ -1250,6 +1294,8 @@ static void ippool_init2(void)
 	if (triton_module_loaded("radius"))
 		triton_event_register_handler(EV_RADIUS_ACCESS_ACCEPT, (triton_event_func)ev_radius_access_accept);
 #endif
+
+	cli_register_simple_cmd2(show_pool_exec, NULL, 2, "show", "ippool");
 
 	triton_event_register_handler(EV_CONFIG_RELOAD, (triton_event_func)ippool_reload);
 }
