@@ -148,6 +148,10 @@ static struct sstp_serv_t {
 	struct triton_md_handler_t hnd;
 
 	struct sockaddr_t addr;
+	/* address a reload wants the listening socket moved to */
+	struct sockaddr_t new_addr;
+	/* set once the listening socket is up and its context registered */
+	int running;
 
 	SSL_CTX *ssl_ctx;
 } serv;
@@ -2423,7 +2427,9 @@ static void sstp_serv_close(struct triton_context_t *ctx)
 {
 	struct sstp_serv_t *serv = container_of(ctx, typeof(*serv), ctx);
 
-	triton_md_unregister_handler(&serv->hnd, 1);
+	/* a failed rebind can leave us without a registered listener */
+	if (serv->hnd.tpd)
+		triton_md_unregister_handler(&serv->hnd, 1);
 	triton_context_unregister(ctx);
 
 	if (serv->ssl_ctx)
@@ -2752,6 +2758,9 @@ void __export sstp_get_stat(unsigned int **starting, unsigned int **active)
 	*active = &stat_active;
 }
 
+static void sstp_parse_bind(struct sockaddr_t *addr);
+static void sstp_serv_rebind(struct sstp_serv_t *s);
+
 static void load_config(void)
 {
 	int ipmode;
@@ -2856,6 +2865,18 @@ static void load_config(void)
 		/* Makes compiler happy */
 		break;
 	}
+
+	/*
+	 * serv.running is only set once the listening socket is up and its
+	 * context registered, which happens after the call to load_config()
+	 * from sstp_init(), so this only ever triggers on a reload. The TLS
+	 * material is handled by ssl_load_config() above and needs no rebind.
+	 * Whether there is anything to do is decided in serv.ctx, which owns
+	 * hnd.
+	 */
+	sstp_parse_bind(&serv.new_addr);
+	if (serv.running)
+		triton_context_call(&serv.ctx, (triton_event_func)sstp_serv_rebind, &serv);
 }
 
 static struct sstp_serv_t serv = {
@@ -2864,13 +2885,12 @@ static struct sstp_serv_t serv = {
 	.ctx.before_switch = sstp_ctx_switch,
 };
 
-static void sstp_init(void)
+static void sstp_parse_bind(struct sockaddr_t *addr)
 {
-	struct sockaddr_t *addr = &serv.addr;
-	struct linger linger;
-	struct stat st;
-	int port, value;
+	int port;
 	char *opt;
+
+	memset(addr, 0, sizeof(*addr));
 
 	opt = conf_get_opt("sstp", "port");
 	if (opt && atoi(opt) > 0)
@@ -2891,22 +2911,32 @@ static void sstp_init(void)
 		addr->u.sin6.sin6_family = AF_INET6;
 		addr->u.sin6.sin6_port = htons(port);
 	} else {
-		addr->len = sizeof(addr->u.sin);		
+		addr->len = sizeof(addr->u.sin);
 		addr->u.sin.sin_family = AF_INET;
 		if (!opt || inet_pton(AF_INET, opt, &addr->u.sin.sin_addr) <= 0)
 			addr->u.sin.sin_addr.s_addr = htonl(INADDR_ANY);
 		addr->u.sin.sin_port = htons(port);
 	}
+}
 
-	serv.hnd.fd = socket(addr->u.sa.sa_family, SOCK_STREAM, 0);
-	if (serv.hnd.fd < 0) {
-		log_emerg("sstp: failed to create server socket: %s\n", strerror(errno));
-		return;
+/* Returns the listening socket, or -errno of the step that failed */
+static int sstp_serv_open(const struct sockaddr_t *addr)
+{
+	struct linger linger;
+	struct stat st;
+	int fd, err, value;
+
+	fd = socket(addr->u.sa.sa_family, SOCK_STREAM, 0);
+	if (fd < 0) {
+		err = errno;
+		log_error("sstp: failed to create server socket: %s\n", strerror(err));
+		return -err;
 	}
 
-	value = fcntl(serv.hnd.fd, F_GETFD);
-	if (value < 0 || fcntl(serv.hnd.fd, F_SETFD, value | FD_CLOEXEC) < 0) {
-		log_emerg("sstp: failed to set socket flags: %s\n", strerror(errno));
+	value = fcntl(fd, F_GETFD);
+	if (value < 0 || fcntl(fd, F_SETFD, value | FD_CLOEXEC) < 0) {
+		err = errno;
+		log_error("sstp: failed to set socket flags: %s\n", strerror(err));
 		goto error_close;
 	}
 
@@ -2917,16 +2947,19 @@ static void sstp_init(void)
 		}
 	} else {
 		value = 1;
-		setsockopt(serv.hnd.fd, SOL_SOCKET, SO_REUSEADDR, &value, sizeof(value));
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &value, sizeof(value));
 
 		/* quick timeout */
 		linger.l_onoff = 1;
 		linger.l_linger = 5;
-		setsockopt(serv.hnd.fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+		setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
 	}
 
-	if (bind(serv.hnd.fd, &addr->u.sa, addr->len) < 0) {
-		log_emerg("sstp: failed to bind socket: %s\n", strerror(errno));
+	if (bind(fd, &addr->u.sa, addr->len) < 0) {
+		err = errno;
+		/* EADDRINUSE is expected while the old listener still overlaps */
+		if (err != EADDRINUSE)
+			log_error("sstp: failed to bind socket: %s\n", strerror(err));
 		goto error_close;
 	}
 
@@ -2936,15 +2969,112 @@ static void sstp_init(void)
 		log_warn("sstp: failed to set socket permissions: %s\n", strerror(errno));
 	}
 
-	if (listen(serv.hnd.fd, 10) < 0) {
-		log_emerg("sstp: failed to listen socket: %s\n", strerror(errno));
+	if (listen(fd, 10) < 0) {
+		err = errno;
+		log_error("sstp: failed to listen socket: %s\n", strerror(err));
 		goto error_unlink;
 	}
 
-	value = fcntl(serv.hnd.fd, F_GETFL);
-	if (fcntl(serv.hnd.fd, F_SETFL, value | O_NONBLOCK)) {
-		log_emerg("sstp: failed to set nonblocking mode: %s\n", strerror(errno));
+	value = fcntl(fd, F_GETFL);
+	if (fcntl(fd, F_SETFL, value | O_NONBLOCK)) {
+		err = errno;
+		log_error("sstp: failed to set nonblocking mode: %s\n", strerror(err));
 		goto error_unlink;
+	}
+
+	return fd;
+
+error_unlink:
+	if (addr->u.sa.sa_family == AF_UNIX && addr->u.sun.sun_path[0])
+		unlink(addr->u.sun.sun_path);
+error_close:
+	close(fd);
+
+	return -err;
+}
+
+static void sstp_serv_attach(struct sstp_serv_t *s, int fd)
+{
+	s->hnd.fd = fd;
+	triton_md_register_handler(&s->ctx, &s->hnd);
+	triton_md_enable_handler(&s->hnd, MD_MODE_READ);
+}
+
+/*
+ * Runs in serv.ctx, so it is serialised against sstp_connect() on the
+ * listening socket. Established sessions keep their own accepted socket
+ * and their own SSL context and are not touched. The new socket is bound
+ * before the old one is dropped where possible, so a bind failure leaves
+ * the current listener serving rather than leaving us with none.
+ */
+static void sstp_serv_rebind(struct sstp_serv_t *s)
+{
+	char old_path[sizeof(s->addr.u.sun.sun_path)] = { 0 };
+	char buf[ADDRSTR_MAXLEN];
+	int fd, err;
+
+	/* a listener lost to a failed rebind is retried even on the same address */
+	if (s->hnd.tpd && !memcmp(&s->new_addr, &s->addr, sizeof(s->addr)))
+		return;
+
+	fd = sstp_serv_open(&s->new_addr);
+	if (fd == -EADDRINUSE && s->hnd.tpd) {
+		/*
+		 * Linux refuses a bind() that overlaps a socket in LISTEN state
+		 * on the same port, SO_REUSEADDR notwithstanding - e.g. moving
+		 * from 0.0.0.0 to a specific address. Release the old listener
+		 * and fall back to it if the new address still fails.
+		 */
+		triton_md_unregister_handler(&s->hnd, 1);
+		fd = sstp_serv_open(&s->new_addr);
+		if (fd < 0) {
+			err = -fd;
+			sockaddr_ntop(&s->addr, buf, sizeof(buf), 0);
+			fd = sstp_serv_open(&s->addr);
+			if (fd < 0) {
+				log_error("sstp: cannot bind the new address (%s),"
+					  " nor restore %s, not listening\n", strerror(err), buf);
+				return;
+			}
+			sstp_serv_attach(s, fd);
+			log_error("sstp: cannot bind the new address (%s),"
+				  " still listening on %s\n", strerror(err), buf);
+			return;
+		}
+	} else if (fd < 0) {
+		sockaddr_ntop(&s->addr, buf, sizeof(buf), 0);
+		log_error("sstp: cannot bind the new address (%s), %s %s\n", strerror(-fd),
+			  s->hnd.tpd ? "still listening on" : "not listening, was", buf);
+		return;
+	} else if (s->hnd.tpd)
+		triton_md_unregister_handler(&s->hnd, 1);
+
+	if (s->addr.u.sa.sa_family == AF_UNIX && s->addr.u.sun.sun_path[0])
+		memcpy(old_path, s->addr.u.sun.sun_path, sizeof(old_path));
+
+	sstp_serv_attach(s, fd);
+
+	memcpy(&s->addr, &s->new_addr, sizeof(s->addr));
+
+	/* only now that we no longer serve it, drop the old socket file */
+	if (old_path[0] &&
+	    !(s->addr.u.sa.sa_family == AF_UNIX &&
+	      !strcmp(old_path, s->addr.u.sun.sun_path)))
+		unlink(old_path);
+
+	sockaddr_ntop(&s->addr, buf, sizeof(buf), 0);
+	log_info1("sstp: now listening on %s\n", buf);
+}
+
+static void sstp_init(void)
+{
+	sstp_parse_bind(&serv.addr);
+
+	serv.hnd.fd = sstp_serv_open(&serv.addr);
+	if (serv.hnd.fd < 0) {
+		log_emerg("sstp: disabled, could not set up the listening socket: %s\n",
+			  strerror(-serv.hnd.fd));
+		return;
 	}
 
 	conn_pool = mempool_create(sizeof(struct sstp_conn_t));
@@ -2956,18 +3086,13 @@ static void sstp_init(void)
 	triton_md_enable_handler(&serv.hnd, MD_MODE_READ);
 	triton_context_wakeup(&serv.ctx);
 
+	serv.running = 1;
+
 	cli_register_simple_cmd2(show_stat_exec, NULL, 2, "show", "stat");
 
 	triton_event_register_handler(EV_MPPE_KEYS, (triton_event_func)ev_mppe_keys);
 	triton_event_register_handler(EV_SES_AUTHORIZED, (triton_event_func)ev_ses_authorized);
 	triton_event_register_handler(EV_CONFIG_RELOAD, (triton_event_func)load_config);
-	return;
-
-error_unlink:
-	if (addr->u.sa.sa_family == AF_UNIX && addr->u.sun.sun_path[0])
-		unlink(addr->u.sun.sun_path);
-error_close:
-	close(serv.hnd.fd);
 }
 
 DEFINE_INIT(20, sstp_init);

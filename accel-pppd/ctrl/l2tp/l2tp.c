@@ -117,6 +117,8 @@ struct l2tp_serv_t
 	struct triton_context_t ctx;
 	struct triton_md_handler_t hnd;
 	struct sockaddr_in addr;
+	/* address a reload wants the server socket moved to */
+	struct sockaddr_in new_addr;
 };
 
 struct l2tp_sess_t
@@ -4599,92 +4601,110 @@ static struct l2tp_serv_t udp_serv =
 	.ctx.close=l2tp_ip_close,
 };*/
 
-static int start_udp_server(void)
+static void l2tp_parse_bind(struct sockaddr_in *addr)
 {
-	struct sockaddr_in addr;
 	const char *opt;
-	int flag;
 
-	udp_serv.hnd.fd = socket(PF_INET, SOCK_DGRAM, 0);
-	if (udp_serv.hnd.fd < 0) {
+	memset(addr, 0, sizeof(*addr));
+	addr->sin_family = AF_INET;
+
+	opt = conf_get_opt("l2tp", "bind");
+	if (opt)
+		addr->sin_addr.s_addr = inet_addr(opt);
+	else
+		addr->sin_addr.s_addr = htonl(INADDR_ANY);
+
+	opt = conf_get_opt("l2tp", "port");
+	if (opt && atoi(opt) > 0)
+		conf_port = atoi(opt);
+	else
+		conf_port = L2TP_PORT;
+	addr->sin_port = htons(conf_port);
+}
+
+static int l2tp_udp_open(const struct sockaddr_in *addr)
+{
+	int fd, flag;
+
+	fd = socket(PF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
 			  " socket(PF_INET) failed: %s\n", strerror(errno));
 		return -1;
 	}
 
-	flag = fcntl(udp_serv.hnd.fd, F_GETFD);
+	flag = fcntl(fd, F_GETFD);
 	if (flag < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
 			  " fcntl(F_GETFD) failed: %s\n", strerror(errno));
 		goto err_fd;
 	}
-	flag = fcntl(udp_serv.hnd.fd, F_SETFD, flag | FD_CLOEXEC);
+	flag = fcntl(fd, F_SETFD, flag | FD_CLOEXEC);
 	if (flag < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
 			  " fcntl(F_SETFD) failed: %s\n", strerror(errno));
 		goto err_fd;
 	}
 
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-
-	opt = conf_get_opt("l2tp", "bind");
-	if (opt)
-		addr.sin_addr.s_addr = inet_addr(opt);
-	else
-		addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
-	opt = conf_get_opt("l2tp", "port");
-	if (opt && atoi(opt) > 0)
-		conf_port = atoi(opt);
-	addr.sin_port = htons(conf_port);
-
-	if (setsockopt(udp_serv.hnd.fd, SOL_SOCKET, SO_REUSEADDR,
-		       &udp_serv.hnd.fd, sizeof(udp_serv.hnd.fd)) < 0) {
+	flag = 1;
+	if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &flag, sizeof(flag)) < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
 			  " setsockopt(SO_REUSEADDR) failed: %s\n",
 			  strerror(errno));
 		goto err_fd;
 	}
-	if (setsockopt(udp_serv.hnd.fd, SOL_SOCKET, SO_NO_CHECK,
-		       &udp_serv.hnd.fd, sizeof(udp_serv.hnd.fd)) < 0) {
+	flag = 1;
+	if (setsockopt(fd, SOL_SOCKET, SO_NO_CHECK, &flag, sizeof(flag)) < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
 			  " setsockopt(SO_NO_CHECK) failed: %s\n",
 			  strerror(errno));
 		goto err_fd;
 	}
 
-	if (bind(udp_serv.hnd.fd,
-		 (struct sockaddr *) &addr, sizeof (addr)) < 0) {
+	if (bind(fd, (struct sockaddr *) addr, sizeof(*addr)) < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
-			  " bind() failed: %s\n",
-			  strerror(errno));
+			  " bind() failed: %s\n", strerror(errno));
 		goto err_fd;
 	}
 
-	flag = fcntl(udp_serv.hnd.fd, F_GETFL);
+	flag = fcntl(fd, F_GETFL);
 	if (flag < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
-			  " fcntl(F_GETFL) failed: %s\n",
-			  strerror(errno));
+			  " fcntl(F_GETFL) failed: %s\n", strerror(errno));
 		goto err_fd;
 	}
-	flag = fcntl(udp_serv.hnd.fd, F_SETFL, flag | O_NONBLOCK);
+	flag = fcntl(fd, F_SETFL, flag | O_NONBLOCK);
 	if (flag < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
-			  " fcntl(F_SETFL) failed: %s\n",
-			  strerror(errno));
+			  " fcntl(F_SETFL) failed: %s\n", strerror(errno));
 		goto err_fd;
 	}
 
 	flag = 1;
-	if (setsockopt(udp_serv.hnd.fd, IPPROTO_IP,
-		       IP_PKTINFO, &flag, sizeof(flag)) < 0) {
+	if (setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &flag, sizeof(flag)) < 0) {
 		log_error("l2tp: impossible to start L2TP server:"
 			  " setsockopt(IP_PKTINFO) failed: %s\n",
 			  strerror(errno));
 		goto err_fd;
 	}
+
+	return fd;
+
+err_fd:
+	close(fd);
+
+	return -1;
+}
+
+static int start_udp_server(void)
+{
+	struct sockaddr_in addr;
+
+	l2tp_parse_bind(&addr);
+
+	udp_serv.hnd.fd = l2tp_udp_open(&addr);
+	if (udp_serv.hnd.fd < 0)
+		return -1;
 
 	memcpy(&udp_serv.addr, &addr, sizeof(addr));
 
@@ -4714,6 +4734,37 @@ err_fd:
 	udp_serv.hnd.fd = -1;
 
 	return -1;
+}
+
+/*
+ * Runs in udp_serv.ctx, so it is serialised against l2tp_udp_read() on the
+ * server socket. Established tunnels have their own sockets and contexts and
+ * are not affected. The replacement socket is bound before the old one is
+ * dropped, so a bind failure leaves the running listener in place.
+ */
+static void l2tp_udp_rebind(struct l2tp_serv_t *serv)
+{
+	int fd;
+
+	fd = l2tp_udp_open(&serv->new_addr);
+	if (fd < 0) {
+		log_error("l2tp: cannot bind %s:%i, still listening on %s:%i\n",
+			  inet_ntoa(serv->new_addr.sin_addr),
+			  ntohs(serv->new_addr.sin_port),
+			  inet_ntoa(serv->addr.sin_addr),
+			  ntohs(serv->addr.sin_port));
+		return;
+	}
+
+	triton_md_unregister_handler(&serv->hnd, 1);
+	serv->hnd.fd = fd;
+	triton_md_register_handler(&serv->ctx, &serv->hnd);
+	triton_md_enable_handler(&serv->hnd, MD_MODE_READ);
+
+	memcpy(&serv->addr, &serv->new_addr, sizeof(serv->addr));
+
+	log_info1("l2tp: now listening on %s:%i\n",
+		  inet_ntoa(serv->addr.sin_addr), ntohs(serv->addr.sin_port));
 }
 
 static int show_stat_exec(const char *cmd, char * const *fields, int fields_cnt, void *client)
@@ -5079,6 +5130,18 @@ static void load_config(void)
 		/* Makes compiler happy */
 		break;
 	}
+
+	/*
+	 * udp_serv.addr is zero until start_udp_server() has succeeded, which
+	 * happens after the call to load_config() from l2tp_init(), so this
+	 * only ever triggers on a reload.
+	 */
+	l2tp_parse_bind(&udp_serv.new_addr);
+	if (udp_serv.addr.sin_family == AF_INET &&
+	    memcmp(&udp_serv.new_addr, &udp_serv.addr, sizeof(udp_serv.addr)))
+		triton_context_call(&udp_serv.ctx,
+				    (triton_event_func)l2tp_udp_rebind,
+				    &udp_serv);
 }
 
 static void l2tp_init(void)
