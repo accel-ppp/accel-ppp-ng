@@ -173,15 +173,15 @@ static int parse2(const char *str, uint32_t *begin, uint32_t *end)
 	return 0;
 }
 
-static void add_range(struct ippool_t *p, struct list_head *list, const char *name, void (*generate)(struct ippool_t *))
+static int add_range(struct ippool_t *p, struct list_head *list, const char *name, void (*generate)(struct ippool_t *))
 {
 	uint32_t i,startip, endip;
 	struct ipaddr_t *ip;
 
 	if (parse1(name, &startip, &endip)) {
 		if (parse2(name, &startip, &endip)) {
-			fprintf(stderr, "ippool: cann't parse '%s'\n", name);
-			_exit(EXIT_FAILURE);
+			log_error("ippool: cann't parse '%s'\n", name);
+			return -1;
 		}
 	}
 
@@ -195,6 +195,8 @@ static void add_range(struct ippool_t *p, struct list_head *list, const char *na
 	p->startip = startip;
 	p->endip = endip;
 	p->generate = generate;
+
+	return 0;
 }
 
 static uint8_t get_random()
@@ -646,12 +648,16 @@ static void ippool_init2(void)
 				continue;
 			}
 
-			if (!strcmp(opt->name, "gw"))
-				add_range(pool, &pool->gw_list, opt->val, generate);
-			else if (!strcmp(opt->name, "tunnel"))
-				add_range(pool, &pool->tunnel_list, opt->val, generate);
-			else if (!opt->val || strchr(opt->name, ','))
-				add_range(pool, &pool->tunnel_list, opt->name, generate);
+			if (!strcmp(opt->name, "gw")) {
+				if (add_range(pool, &pool->gw_list, opt->val, generate))
+					continue;
+			} else if (!strcmp(opt->name, "tunnel")) {
+				if (add_range(pool, &pool->tunnel_list, opt->val, generate))
+					continue;
+			} else if (!opt->val || strchr(opt->name, ',')) {
+				if (add_range(pool, &pool->tunnel_list, opt->name, generate))
+					continue;
+			}
 
 			if (next)
 				pool->next = next;
