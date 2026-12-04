@@ -109,6 +109,22 @@ struct pppoe_serv_t
 	unsigned int is_vpppoe:1;
 	unsigned int stop_cause;
 
+	/*
+	 * Set while load_interfaces() reconciles serv_list against the
+	 * [pppoe] section; servers left unmarked are no longer configured.
+	 * Deliberately not a bitfield: it shares no word with stopping,
+	 * which _server_stop() writes without holding serv_lock.
+	 */
+	int active;
+
+	/*
+	 * vlan_mon_dyn: created by vlan-mon rather than by an "interface"
+	 * option. vlan_mon_covered: its VLAN is within a vlan-mon range of
+	 * the current configuration, see load_vlan_mon().
+	 */
+	int vlan_mon_dyn;
+	int vlan_mon_covered;
+
 #ifdef HAVE_SESSION_HOOKS
 	/* hooks set to sessions for this server */
 	struct ap_session_hooks_t *ses_hooks;
@@ -139,6 +155,8 @@ struct monitored_link_list_entry_t {
 	struct list_head entry;
 	char *name;
 	char *opt;
+	/* named by an "interface" option, see load_interfaces() */
+	int active;
 };
 extern struct list_head monitored_link_list;
 

@@ -647,6 +647,10 @@ struct pptp_serv_t
 {
 	struct triton_context_t ctx;
 	struct triton_md_handler_t hnd;
+	/* address the listening socket is bound to, and the one a reload
+	 * wants it moved to */
+	struct sockaddr_in addr;
+	struct sockaddr_in new_addr;
 };
 
 static int pptp_connect(struct triton_md_handler_t *h)
@@ -764,8 +768,148 @@ static int pptp_connect(struct triton_md_handler_t *h)
 static void pptp_serv_close(struct triton_context_t *ctx)
 {
 	struct pptp_serv_t *s=container_of(ctx,typeof(*s),ctx);
-	triton_md_unregister_handler(&s->hnd, 1);
+	/* a failed rebind can leave us without a registered listener */
+	if (s->hnd.tpd)
+		triton_md_unregister_handler(&s->hnd, 1);
 	triton_context_unregister(ctx);
+}
+
+static int pptp_parse_bind(struct sockaddr_in *addr)
+{
+	char *opt;
+
+	memset(addr, 0, sizeof(*addr));
+	addr->sin_family = AF_INET;
+
+	opt = conf_get_opt("pptp", "bind");
+	if (opt) {
+		if (!inet_aton(opt, &addr->sin_addr)) {
+			log_error("pptp: failed to parse bind address '%s'\n", opt);
+			return -1;
+		}
+	} else
+		addr->sin_addr.s_addr = htonl(INADDR_ANY);
+
+	opt = conf_get_opt("pptp", "port");
+	if (opt && atoi(opt) > 0)
+		addr->sin_port = htons(atoi(opt));
+	else
+		addr->sin_port = htons(PPTP_PORT);
+
+	return 0;
+}
+
+/* Returns the listening socket, or -errno of the step that failed */
+static int pptp_serv_open(const struct sockaddr_in *addr)
+{
+	int fd, err, f = 1;
+
+	fd = socket(PF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		err = errno;
+		log_error("pptp: failed to create server socket: %s\n", strerror(err));
+		return -err;
+	}
+
+	fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &f, sizeof(f));
+
+	if (bind(fd, (struct sockaddr *)addr, sizeof(*addr)) < 0) {
+		err = errno;
+		/* EADDRINUSE is expected while the old listener still overlaps */
+		if (err != EADDRINUSE)
+			log_error("pptp: failed to bind socket: %s\n", strerror(err));
+		goto out_err;
+	}
+
+	if (listen(fd, 100) < 0) {
+		err = errno;
+		log_error("pptp: failed to listen socket: %s\n", strerror(err));
+		goto out_err;
+	}
+
+	if (fcntl(fd, F_SETFL, O_NONBLOCK)) {
+		err = errno;
+		log_error("pptp: failed to set nonblocking mode: %s\n", strerror(err));
+		goto out_err;
+	}
+
+	return fd;
+
+out_err:
+	close(fd);
+	return -err;
+}
+
+static void pptp_serv_attach(struct pptp_serv_t *s, int fd)
+{
+	s->hnd.fd = fd;
+	triton_md_register_handler(&s->ctx, &s->hnd);
+	triton_md_enable_handler(&s->hnd, MD_MODE_READ);
+}
+
+static void pptp_serv_detach(struct pptp_serv_t *s)
+{
+	if (s->hnd.tpd)
+		triton_md_unregister_handler(&s->hnd, 1);
+}
+
+/*
+ * Runs in serv.ctx, so it is serialised against pptp_connect() on the
+ * listening socket. Established sessions have their own accepted sockets
+ * and are not affected by replacing the listener.
+ */
+static void pptp_serv_rebind(struct pptp_serv_t *s)
+{
+	char cur[INET_ADDRSTRLEN], new[INET_ADDRSTRLEN];
+	int fd, err;
+
+	/* a listener lost to a failed rebind is retried even on the same address */
+	if (s->hnd.tpd && !memcmp(&s->new_addr, &s->addr, sizeof(s->addr)))
+		return;
+
+	inet_ntop(AF_INET, &s->addr.sin_addr, cur, sizeof(cur));
+	inet_ntop(AF_INET, &s->new_addr.sin_addr, new, sizeof(new));
+
+	/* open the replacement first, so a failure keeps the old listener */
+	fd = pptp_serv_open(&s->new_addr);
+	if (fd == -EADDRINUSE && s->hnd.tpd) {
+		/*
+		 * Linux refuses a bind() that overlaps a socket in LISTEN state
+		 * on the same port, SO_REUSEADDR notwithstanding - e.g. moving
+		 * from 0.0.0.0 to a specific address. Release the old listener
+		 * and fall back to it if the new address still fails.
+		 */
+		pptp_serv_detach(s);
+		fd = pptp_serv_open(&s->new_addr);
+		if (fd < 0) {
+			err = -fd;
+			fd = pptp_serv_open(&s->addr);
+			if (fd < 0) {
+				log_error("pptp: cannot bind %s:%i (%s), nor restore %s:%i,"
+					  " not listening\n",
+					  new, ntohs(s->new_addr.sin_port), strerror(err),
+					  cur, ntohs(s->addr.sin_port));
+				return;
+			}
+			pptp_serv_attach(s, fd);
+			log_error("pptp: cannot bind %s:%i (%s), still listening on %s:%i\n",
+				  new, ntohs(s->new_addr.sin_port), strerror(err),
+				  cur, ntohs(s->addr.sin_port));
+			return;
+		}
+	} else if (fd < 0) {
+		log_error("pptp: cannot bind %s:%i (%s), %s\n",
+			  new, ntohs(s->new_addr.sin_port), strerror(-fd),
+			  s->hnd.tpd ? "still listening on the old address" : "not listening");
+		return;
+	} else
+		pptp_serv_detach(s);
+
+	pptp_serv_attach(s, fd);
+	memcpy(&s->addr, &s->new_addr, sizeof(s->addr));
+
+	log_info1("pptp: now listening on %s:%i\n", new, ntohs(s->addr.sin_port));
 }
 
 static struct pptp_serv_t serv=
@@ -852,13 +996,22 @@ static void load_config(void)
 		/* Makes compiler happy */
 		break;
 	}
+
+	/*
+	 * serv.addr is only set once the listening socket is up and its
+	 * context registered, so this does nothing on the call from
+	 * pptp_init() and nothing if we failed to start at all. Whether
+	 * there is anything to do is decided in serv.ctx, which owns hnd.
+	 */
+	if (serv.addr.sin_family == AF_INET &&
+	    !pptp_parse_bind(&serv.new_addr))
+		triton_context_call(&serv.ctx, (triton_event_func)pptp_serv_rebind, &serv);
 }
 
 static void pptp_init(void)
 {
 	struct sockaddr_in addr;
-	char *opt;
-	int fd, f = 1;
+	int fd;
 
 	fd = socket(AF_PPPOX, SOCK_STREAM, PX_PROTO_PPTP);
 	if (fd >= 0)
@@ -866,50 +1019,16 @@ static void pptp_init(void)
 	else if (system("modprobe -q pptp"))
 		log_warn("failed to load pptp kernel module\n");
 
-	serv.hnd.fd = socket(PF_INET, SOCK_STREAM, 0);
-	if (serv.hnd.fd < 0) {
-		log_emerg("pptp: failed to create server socket: %s\n", strerror(errno));
+	if (pptp_parse_bind(&addr)) {
+		log_emerg("pptp: disabled, invalid bind address\n");
 		return;
 	}
 
-	fcntl(serv.hnd.fd, F_SETFD, fcntl(serv.hnd.fd, F_GETFD) | FD_CLOEXEC);
-
-	memset(&addr, 0, sizeof(addr));
-	addr.sin_family = AF_INET;
-
-	opt = conf_get_opt("pptp", "bind");
-	if (opt) {
-		if (!inet_aton(opt, &addr.sin_addr)) {
-			log_emerg("pptp: failed to parse bind address '%s'\n", opt);
-			close(serv.hnd.fd);
-			return;
-		}
-	} else
-		addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
-	opt = conf_get_opt("pptp", "port");
-	if (opt && atoi(opt) > 0)
-		addr.sin_port = htons(atoi(opt));
-	else
-		addr.sin_port = htons(PPTP_PORT);
-
-  setsockopt(serv.hnd.fd, SOL_SOCKET, SO_REUSEADDR, &f, sizeof(f));
-  if (bind (serv.hnd.fd, (struct sockaddr *) &addr, sizeof (addr)) < 0) {
-    log_emerg("pptp: failed to bind socket: %s\n", strerror(errno));
-		close(serv.hnd.fd);
-    return;
-  }
-
-  if (listen (serv.hnd.fd, 100) < 0) {
-    log_emerg("pptp: failed to listen socket: %s\n", strerror(errno));
-		close(serv.hnd.fd);
-    return;
-  }
-
-	if (fcntl(serv.hnd.fd, F_SETFL, O_NONBLOCK)) {
-    log_emerg("pptp: failed to set nonblocking mode: %s\n", strerror(errno));
-		close(serv.hnd.fd);
-    return;
+	serv.hnd.fd = pptp_serv_open(&addr);
+	if (serv.hnd.fd < 0) {
+		log_emerg("pptp: disabled, could not set up the listening socket: %s\n",
+			  strerror(-serv.hnd.fd));
+		return;
 	}
 
 	conn_pool = mempool_create(sizeof(struct pptp_conn_t));
@@ -920,6 +1039,8 @@ static void pptp_init(void)
 	triton_md_register_handler(&serv.ctx, &serv.hnd);
 	triton_md_enable_handler(&serv.hnd, MD_MODE_READ);
 	triton_context_wakeup(&serv.ctx);
+
+	memcpy(&serv.addr, &addr, sizeof(serv.addr));
 
 	cli_register_simple_cmd2(show_stat_exec, NULL, 2, "show", "stat");
 
